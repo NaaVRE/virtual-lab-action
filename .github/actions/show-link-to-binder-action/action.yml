@@ -25,6 +25,7 @@ runs:
         INPUT_BINDER_LAUNCH_REPO_URL: ${{ inputs.binder_launch_repo_url }}
         INPUT_MESSAGE_KIND: ${{ inputs.message_kind }}
       with:
+        retries: 3
         # language=javascript
         script: |
           const MARKER = '<!-- virtual-lab-action-binder-comment -->';
