@@ -17,6 +17,8 @@ runs:
       uses: actions/github-script@v7
       with:
         github-token: ${{ github.token }}
+        retries: 3
+        # language=javascript
         script: |
           const { owner, repo } = context.repo;
           const ref = 'tags/latest';
@@ -60,10 +62,17 @@ runs:
         import json
         import os
         import sys
+        import time
         import httpx
 
-        last_phase = None
-        event_data = []
+        MAX_ATTEMPTS = 4
+        MAX_RETRY_DELAY = 30
+        RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+        class RetryableError(Exception):
+            pass
+
 
         def parse_event_phase(data):
             try:
@@ -73,30 +82,66 @@ runs:
             phase = event.get("phase") if isinstance(event, dict) else None
             return phase if isinstance(phase, str) else None
 
-        try:
-            with httpx.stream(
-                "POST",
-                os.environ["INPUT_NAAVRE_BUILD_REPO_URL"],
-                headers={
-                    "Authorization": f"Bearer {os.environ["INPUT_NAAVRE_BUILD_TOKEN"]}",
-                    "Accept": "text/event-stream",
-                },
-                timeout=httpx.Timeout(None, connect=10),
-            ) as response:
-                response.raise_for_status()
-                for line in response.iter_lines():
-                    print(line, flush=True)
-                    if not line:
-                        if event_data:
-                            last_phase = parse_event_phase(event_data)
-                            event_data.clear()
-                    elif line.startswith("data:"):
-                        event_data.append(line[len("data:"):].strip())
-                if event_data:
-                    last_phase = parse_event_phase(event_data)
-        except httpx.HTTPError as error:
-            print(f"::error::NaaVRE build request failed: {error}", file=sys.stderr)
-            sys.exit(1)
+
+        def build():
+            last_phase = None
+            event_data = []
+            stream_started = False
+            try:
+                with httpx.stream(
+                    "POST",
+                    os.environ["INPUT_NAAVRE_BUILD_REPO_URL"],
+                    headers={
+                        "Authorization": f"Bearer {os.environ["INPUT_NAAVRE_BUILD_TOKEN"]}",
+                        "Accept": "text/event-stream",
+                    },
+                    timeout=httpx.Timeout(None, connect=10),
+                ) as response:
+                    if response.status_code in RETRY_STATUS_CODES:
+                        raise RetryableError(
+                            f"HTTP {response.status_code} {response.reason_phrase}",
+                        )
+                    response.raise_for_status()
+                    stream_started = True
+                    for line in response.iter_lines():
+                        print(line, flush=True)
+                        if not line:
+                            if event_data:
+                                last_phase = parse_event_phase(event_data)
+                                event_data.clear()
+                        elif line.startswith("data:"):
+                            event_data.append(line[len("data:"):].strip())
+                    if event_data:
+                        last_phase = parse_event_phase(event_data)
+            except httpx.TransportError as error:
+                if stream_started:
+                    raise
+                raise RetryableError(str(error) or type(error).__name__) from error
+            return last_phase
+
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                last_phase = build()
+                break
+            except RetryableError as error:
+                if attempt == MAX_ATTEMPTS:
+                    print(
+                        f"::error::NaaVRE build request failed after "
+                        f"{MAX_ATTEMPTS} attempts: {error}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                delay = min(2 ** attempt, MAX_RETRY_DELAY)
+                print(
+                    f"::warning::NaaVRE build request failed (attempt "
+                    f"{attempt}/{MAX_ATTEMPTS}): {error}; retrying in {delay:g}s",
+                    flush=True,
+                )
+                time.sleep(delay)
+            except httpx.HTTPError as error:
+                print(f"::error::NaaVRE build request failed: {error}", file=sys.stderr)
+                sys.exit(1)
 
         if last_phase not in ("built", "launching", "ready"):
             print(
